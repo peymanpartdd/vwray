@@ -1,0 +1,114 @@
+#!/bin/bash
+
+# ===============================
+# Xray Reality User Manager
+# ===============================
+
+CONFIG_PATH="/usr/local/etc/xray/config.json"
+CLIENT_DIR="/root/clients"
+
+# اطلاعات ثابت سرور
+SERVER_IP="64.20.61.50"
+PORT="443"
+SNI="captive.apple.com"
+FLOW="xtls-rprx-vision"
+VOLUME_LIMIT=50 # GB
+
+# کلیدهای Reality (فقط یکبار ساخته میشن!)
+PRIVATE_KEY="ALwDy9hzCS5qiMyTleg_2xfK42xODfYbvs5yptZajEo"
+PUBLIC_KEY="kuP_Ai9X46MAdyusHJCunyRqRDwXy-etQcsu-nOgcg8"
+
+mkdir -p $CLIENT_DIR
+
+# ========== توابع تولید ==========
+generate_uuid() {
+  cat /proc/sys/kernel/random/uuid
+}
+
+generate_shortid() {
+  echo $RANDOM | md5sum | head -c 8
+}
+
+# ========== مدیریت کاربر ==========
+add_user() {
+  USERNAME=$1
+  if [ -z "$USERNAME" ]; then
+    echo "Usage: $0 add <username>"
+    exit 1
+  fi
+
+  UUID=$(generate_uuid)
+  SHORTID=$(generate_shortid)
+
+  TMP=$(mktemp)
+  jq ".inbounds[0].settings.clients += [{\"id\": \"$UUID\", \"flow\": \"$FLOW\", \"email\": \"$USERNAME\"}] | .inbounds[0].streamSettings.realitySettings.shortIds = [\"$SHORTID\"]" $CONFIG_PATH > "$TMP" && mv "$TMP" $CONFIG_PATH
+
+  LINK="vless://$UUID@$SERVER_IP:$PORT?encryption=none&flow=$FLOW&security=reality&sni=$SNI&fp=chrome&pbk=$PUBLIC_KEY&sid=$SHORTID&type=tcp&headerType=none#$USERNAME"
+
+  echo "$LINK" > "$CLIENT_DIR/$USERNAME.txt"
+  echo "User added: $USERNAME"
+  echo "Link: $LINK"
+
+  systemctl restart xray
+}
+
+remove_user() {
+  USERNAME=$1
+  if [ -z "$USERNAME" ]; then
+    echo "Usage: $0 remove <username>"
+    exit 1
+  fi
+
+  TMP=$(mktemp)
+  jq "del(.inbounds[0].settings.clients[] | select(.email == \"$USERNAME\"))" $CONFIG_PATH > "$TMP" && mv "$TMP" $CONFIG_PATH
+  rm -f "$CLIENT_DIR/$USERNAME.txt"
+
+  echo "User removed: $USERNAME"
+  systemctl restart xray
+}
+
+show_users() {
+  jq -r '.inbounds[0].settings.clients[] | "\(.email) - \(.id)"' $CONFIG_PATH
+}
+
+# ========== مانیتورینگ ==========
+show_usage() {
+  USERNAME=$1
+  if [ -z "$USERNAME" ]; then
+    xray api statsquery --server=127.0.0.1:8080 | jq '.stat[] | select(.name | contains("user>")) | "\(.name): \(.value / 1073741824) GB"'
+  else
+    DOWN=$(xray api statsquery --server=127.0.0.1:8080 | jq ".stat[] | select(.name == \"user>$USERNAME>traffic>downlink\") | .value / 1073741824")
+    UP=$(xray api statsquery --server=127.0.0.1:8080 | jq ".stat[] | select(.name == \"user>$USERNAME>traffic>uplink\") | .value / 1073741824")
+    TOTAL=$(echo "$DOWN + $UP" | bc)
+    echo "Usage for $USERNAME: Down=$DOWN GB | Up=$UP GB | Total=$TOTAL GB"
+  fi
+}
+
+limit_volume() {
+  USERNAME=$1
+  if [ -z "$USERNAME" ]; then
+    echo "Usage: $0 limit_volume <username>"
+    exit 1
+  fi
+
+  DOWN=$(xray api statsquery --server=127.0.0.1:8080 | jq ".stat[] | select(.name == \"user>$USERNAME>traffic>downlink\") | .value / 1073741824")
+  UP=$(xray api statsquery --server=127.0.0.1:8080 | jq ".stat[] | select(.name == \"user>$USERNAME>traffic>uplink\") | .value / 1073741824")
+  TOTAL=$(echo "$DOWN + $UP" | bc)
+
+  if (( $(echo "$TOTAL > $VOLUME_LIMIT" | bc -l) )); then
+    remove_user "$USERNAME"
+    echo "Volume limit ($VOLUME_LIMIT GB) reached for $USERNAME, user removed."
+  else
+    echo "Usage for $USERNAME: $TOTAL GB / $VOLUME_LIMIT GB"
+  fi
+}
+
+# ========== اجرا ==========
+case "$1" in
+  add) add_user "$2" ;;
+  remove) remove_user "$2" ;;
+  show) show_users ;;
+  usage) show_usage "$2" ;;
+  limit_volume) limit_volume "$2" ;;
+  *) echo "Usage: $0 {add <username> | remove <username> | show | usage [username] | limit_volume <username>}" ;;
+esac
